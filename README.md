@@ -181,6 +181,10 @@ MITRE-техника удваивает вес. При скоре `TB_SCORE_THRE
 главного хоста за replay-окно. `manifest.json` содержит размер и SHA-256 каждого файла; после
 загрузки внешний SHA-256 ZIP сверяется с данными IRIS.
 
+Для выборок через legacy Universal Absolute API TicketBridge явно передаёт `Accept: application/json`
+и читает `messages[]`. Пустой replay-интервал возвращает штатный пустой список без CSV/scroll-запроса;
+это применяется и к исходным сообщениям алерта, и к контексту Evidence ZIP.
+
 ```ini
 TB_EVIDENCE_PACK=1              # 0 отключает только пакет, не эскалацию
 TB_EVIDENCE_RAW_LIMIT=200       # лимит каждого Graylog-поиска

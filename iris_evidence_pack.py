@@ -6,7 +6,6 @@ Evidences кейса через Datastore API и помечается file_is_ev
 """
 import argparse
 import base64
-import csv
 from datetime import datetime, timezone
 import hashlib
 import io
@@ -94,14 +93,11 @@ class EvidencePack:
         url = self.graylog + "/api/search/universal/absolute?" + urllib.parse.urlencode(params)
         auth = base64.b64encode((self.graylog_token + ":token").encode()).decode()
         request = urllib.request.Request(url, headers={
-            "Authorization": "Basic " + auth, "X-Requested-By": "ticketbridge-evidence"})
+            "Authorization": "Basic " + auth, "X-Requested-By": "ticketbridge-evidence",
+            "Accept": "application/json"})
         with urllib.request.urlopen(request, context=CTX, timeout=self.timeout) as response:
-            raw = response.read().decode("utf-8", "replace")
-        try:
-            body = json.loads(raw)
-            return [item.get("message", item) for item in body.get("messages", [])]
-        except json.JSONDecodeError:
-            return list(csv.DictReader(io.StringIO(raw)))
+            body = json.loads(response.read().decode("utf-8", "replace"))
+        return [item.get("message", item) for item in body.get("messages", [])]
 
     @staticmethod
     def source_content(alert, fallback):

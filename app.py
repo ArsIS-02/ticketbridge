@@ -492,11 +492,12 @@ def _graylog_sample(event, limit=5):
     url = GRAYLOG + "/api/search/universal/absolute?" + urllib.parse.urlencode(params)
     auth = base64.b64encode((GL_TOKEN + ":token").encode()).decode()
     req = urllib.request.Request(url, headers={
-        "Authorization": "Basic " + auth, "X-Requested-By": "ticketbridge"})
+        "Authorization": "Basic " + auth, "X-Requested-By": "ticketbridge",
+        "Accept": "application/json"})
     try:
         with urllib.request.urlopen(req, timeout=10, context=CTX) as r:
-            text = r.read().decode("utf-8", "replace")
-        return list(csv.DictReader(io.StringIO(text)))
+            body = json.loads(r.read().decode("utf-8", "replace"))
+        return [item.get("message", item) for item in body.get("messages", [])]
     except Exception:
         return []
 

@@ -126,3 +126,16 @@ def test_escalation_attaches_pack(monkeypatch):
     assert called["case_id"] == 99 and called["alert_id"] == 1172
     assert called["score"] == 100 and called["hits"] == 2
     assert any(item.get("tb_event") == "iris_evidence_pack" for item in logs)
+
+
+def test_graylog_search_requests_json_and_accepts_empty_result(monkeypatch):
+    pack = ep.EvidencePack("https://iris", "key", "https://graylog", "token")
+    captured = {}
+
+    def fake_urlopen(request, context, timeout):
+        captured["accept"] = request.get_header("Accept")
+        return io.BytesIO(b'{"total_results":0,"messages":[]}')
+
+    monkeypatch.setattr(ep.urllib.request, "urlopen", fake_urlopen)
+    assert pack.graylog_search("audit", "2020-01-01", "2020-01-02", []) == []
+    assert captured["accept"] == "application/json"

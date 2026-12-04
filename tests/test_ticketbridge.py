@@ -362,3 +362,25 @@ def test_webhook_still_rejects_body_above_configured_limit(monkeypatch):
     assert body_size > 1024
     assert status == 413 and response == {"error": "request too large"}
     assert handled == []
+
+
+def test_graylog_sample_uses_json_and_unwraps_messages(monkeypatch):
+    import io
+
+    monkeypatch.setattr(tb, "GL_TOKEN", "token")
+    captured = {}
+
+    def fake_urlopen(request, timeout, context):
+        captured["accept"] = request.get_header("Accept")
+        return io.BytesIO(json.dumps({
+            "total_results": 1,
+            "messages": [{"message": {"source": "redos-server", "message": "raw event"}}],
+        }).encode())
+
+    monkeypatch.setattr(tb.urllib.request, "urlopen", fake_urlopen)
+    event = {"replay_info": {
+        "query": "audit", "timerange_start": "2020-01-01T00:00:00Z",
+        "timerange_end": "2020-01-02T00:00:00Z",
+    }}
+    assert tb._graylog_sample(event) == [{"source": "redos-server", "message": "raw event"}]
+    assert captured["accept"] == "application/json"
