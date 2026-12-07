@@ -106,6 +106,8 @@ SCORE_MITRE_MULT = float(os.environ.get("TB_SCORE_MITRE_MULT", "2"))
 CASE_SUPPRESSION = int(os.environ.get("TB_CASE_SUPPRESSION", "86400"))
 CASE_REOPEN_MIN_WEIGHT = float(os.environ.get("TB_CASE_REOPEN_MIN_WEIGHT", "50"))
 CASE_EVIDENCE_INTERVAL = int(os.environ.get("TB_CASE_EVIDENCE_INTERVAL", "3600"))
+DEMO_PCAP_RE = re.compile(
+    os.environ.get("TB_DEMO_PCAP_RE", r"demo-c2-eicar-[^/\\]+\.pcap"), re.I)
 IRIS_OPEN_STATUSES = {1, 2, 3, 4, 5, 8}   # всё, кроме Closed(6) и Merged(7)
 _MITRE_RE = re.compile(r"\bT\d{4}(?:\.\d{3})?\b")
 
@@ -719,6 +721,13 @@ def rule_weight(event):
     return w
 
 
+def _demo_pcap_name(event):
+    """Имя явно учебного PCAP, для которого запрещён жизненный цикл кейса."""
+    fields = event.get("fields") or {}
+    filename = str(fields.get("tl_file") or "").strip()
+    return filename if filename and DEMO_PCAP_RE.fullmatch(filename) else ""
+
+
 def iris_corr_key(event, assets):
     """Ключ корреляции: правило Graylog + главный актив.
 
@@ -881,7 +890,19 @@ def _correlated_send(event, payload, assets, iocs):
     Открытый кейс получает события и свежие доказательства вместо новых алертов.
     После закрытия повторы подавляются на TB_CASE_SUPPRESSION; весомое событие
     может переоткрыть кейс. При неизвестном состоянии кейса дубль не создаётся.
+    Учебный PCAP создаёт только алерт: старый кейс не обогащается и не открывается.
     """
+    demo_pcap = _demo_pcap_name(event)
+    if demo_pcap:
+        ok, info = _post_iris(payload)
+        if ok:
+            send_gelf(
+                f"TicketBridge: учебный PCAP {demo_pcap}: IRIS алерт #{info} "
+                "создан без корреляции и автоэскалации",
+                tool="ticketbridge", tb_event="iris_demo_pcap_alert",
+                iris_alert_id=int(info) if str(info).isdigit() else None,
+                demo_pcap=demo_pcap)
+        return ok, info
     key = iris_corr_key(event, assets)
     now = time.time()
     weight = rule_weight(event)
