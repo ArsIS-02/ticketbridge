@@ -30,6 +30,10 @@ ENV:
   TB_SCORE_THRESHOLD — порог скора для автоэскалации алерта в кейс (100)
   TB_SCORE_HIGH/MEDIUM/LOW — вес срабатывания по приоритету Graylog (50/20/5)
   TB_SCORE_MITRE_MULT — множитель веса для правил с MITRE-техникой (2)
+  TB_SUPPRESS_RULES — JSON-массив подавления автоэскалации:
+                    [{"title_prefix": "...", "match": "regex", "reason": "..."}]
+                    совпавшие события фиксируются алертом, но не растят скор
+                    и не эскалируются в кейс
 """
 import base64
 import csv
@@ -38,6 +42,7 @@ import html
 import io
 import json
 import os
+import queue
 import re
 import socket
 import sqlite3
@@ -153,6 +158,68 @@ def _load_availability_rules():
 
 
 AVAILABILITY_RULES = _load_availability_rules()
+
+
+def _load_suppression_rules():
+    """Список подавления автоэскалации из TB_SUPPRESS_RULES (JSON-массив).
+
+    Элементы: {"title_prefix": str, "match": str (regex, опционально),
+    "reason": str}. Событие, попавшее под правило, получает нулевой вес в
+    корреляции: алерт создаётся/обогащается как обычно, но скор не растёт и
+    автоэскалация в кейс невозможна. Ошибка конфигурации безопасно отключает
+    подавление.
+    """
+    raw = os.environ.get("TB_SUPPRESS_RULES", "").strip()
+    if not raw:
+        return []
+    try:
+        data = json.loads(raw)
+        if not isinstance(data, list):
+            return []
+        rules = []
+        for item in data:
+            if not isinstance(item, dict):
+                continue
+            prefix = str(item.get("title_prefix") or "").strip()
+            if not prefix:
+                continue
+            pattern = str(item.get("match") or "").strip()
+            try:
+                rx = re.compile(pattern, re.I) if pattern else None
+            except re.error:
+                continue
+            rules.append({"title_prefix": prefix, "match": rx,
+                          "reason": str(item.get("reason") or "")})
+        return rules
+    except (ValueError, TypeError, AttributeError):
+        return []
+
+
+SUPPRESSION_RULES = _load_suppression_rules()
+
+
+def _suppression_reason(event):
+    """Причина подавления автоэскалации для события либо None.
+
+    Совпадение: префикс заголовка правила плюс опциональный regex по тексту
+    события (message, key, fields.event, fields.tags).
+    """
+    if not SUPPRESSION_RULES:
+        return None
+    title = str(event.get("event_definition_title") or "")
+    if not title:
+        return None
+    f = event.get("fields") or {}
+    hay = " ".join(str(x) for x in (event.get("message"), event.get("key"),
+                                    f.get("event"), f.get("tags"))
+                   if x)
+    for rule in SUPPRESSION_RULES:
+        if not title.startswith(rule["title_prefix"]):
+            continue
+        if rule["match"] is not None and not rule["match"].search(hay):
+            continue
+        return rule["reason"] or rule["title_prefix"]
+    return None
 
 
 class GlpiError(Exception):
@@ -906,6 +973,14 @@ def _correlated_send(event, payload, assets, iocs):
     key = iris_corr_key(event, assets)
     now = time.time()
     weight = rule_weight(event)
+    suppress_reason = _suppression_reason(event)
+    if suppress_reason:
+        # Известный шум: алерт фиксируем, но скор не растёт и кейс не создаётся.
+        send_gelf(
+            f"TicketBridge: автоэскалация подавлена ({suppress_reason})",
+            tool="ticketbridge", tb_event="iris_escalation_suppressed",
+            corr=key)
+        weight = 0.0
     with IRIS_LOCK:
         con = state_db()
         try:
@@ -1449,7 +1524,9 @@ def handle_event(event):
                   zabbix_event_id=zabbix_event_id, corr=corr_key(event))
         return None
 
+    _t0 = time.monotonic()
     event = with_maintenance_context(event)
+    _t_maint = time.monotonic()
     if maintenance_is_active(event):
         fields = event.get("fields") or {}
         send_gelf("TicketBridge: availability-алерт обогащён окном обслуживания HostDeck",
@@ -1461,8 +1538,16 @@ def handle_event(event):
                   maintenance_reason=str(fields.get("maintenance_reason") or ""))
     priority = int(event.get("priority") or 2)
     tid = _handle_event(event) if priority == 3 or is_recovery(event) else None
+    _t_glpi = time.monotonic()
     if not is_recovery(event):
         ok, info = send_iris(event)
+        _t_iris = time.monotonic()
+        send_gelf('TicketBridge: профиль обработки события',
+                  tool='ticketbridge', tb_event='profile',
+                  maint_ms=int((_t_maint - _t0) * 1000),
+                  glpi_ms=int((_t_glpi - _t_maint) * 1000),
+                  iris_ms=int((_t_iris - _t_glpi) * 1000),
+                  corr=corr_key(event))
         send_gelf(f"TicketBridge: IRIS {'алерт #' + info if ok else 'ОШИБКА: ' + info}",
                   tool="ticketbridge", tb_event="iris_alert" if ok else "iris_error",
                   corr=corr_key(event), ticket_id=tid or 0)
@@ -1471,6 +1556,48 @@ def handle_event(event):
             # off: не создаёт поток, БД или сетевые вызовы и не влияет на ответ /hook.
             auto_triage_hook.maybe_start(event, info, STATE_DB, log=send_gelf)
     return tid
+
+
+
+_HOOK_QUEUE = queue.Queue(maxsize=1000)
+
+
+def _hook_worker():
+    """Фоновый обработчик /hook: Graylog получает 200 сразу,
+    событие обрабатывается асинхронно с повторами (3 попытки)."""
+    while True:
+        event = _HOOK_QUEUE.get()
+        try:
+            for attempt in range(3):
+                try:
+                    handle_event(event)
+                    break
+                except Exception as error:
+                    if attempt >= 2:
+                        try:
+                            send_gelf(
+                                'TicketBridge: событие не обработано после 3 попыток: '
+                                + str(error)[:200],
+                                tool='ticketbridge', tb_event='hook_error',
+                                corr=corr_key(event))
+                        except Exception:
+                            pass
+                    else:
+                        time.sleep(2 * (attempt + 1))
+        finally:
+            _HOOK_QUEUE.task_done()
+
+
+def _enqueue_hook_event(event):
+    try:
+        _HOOK_QUEUE.put_nowait(event)
+    except queue.Full:
+        try:
+            send_gelf('TicketBridge: очередь /hook переполнена, событие отброшено',
+                      tool='ticketbridge', tb_event='hook_queue_full',
+                      corr=corr_key(event))
+        except Exception:
+            pass
 
 
 _COLLECTION_JOBS = None
@@ -1709,11 +1836,10 @@ class Handler(BaseHTTPRequestHandler):
         except ValueError:
             return self._json({"error": "bad json"}, 400)
         event = body.get("event") or body  # Graylog шлёт {"event": {...}}
-        try:
-            tid = handle_event(event)
-        except GlpiError as e:
-            return self._json({"ok": False, "error": str(e)[:200]}, 502)
-        self._json({"ok": True, "ticket_id": tid})
+        # Отвечаем Graylog сразу: обработка (IRIS + GLPI) идёт в фоне,
+        # иначе HTTP-уведомление падает по таймауту и ретраится.
+        _enqueue_hook_event(event)
+        self._json({"ok": True, "queued": True})
 
     def do_GET(self):
         p = urlparse(self.path)
@@ -1856,6 +1982,7 @@ class Handler(BaseHTTPRequestHandler):
 
 if __name__ == "__main__":
     threading.Thread(target=sweeper, daemon=True).start()
+    threading.Thread(target=_hook_worker, daemon=True).start()
     print(f"TicketBridge: http://0.0.0.0:{PORT}/hook (GLPI: {GLPI}, "
           f"автозакрытие после {CLOSE_AFTER // 3600} ч тишины)")
     ThreadingHTTPServer(("0.0.0.0", PORT), Handler).serve_forever()
