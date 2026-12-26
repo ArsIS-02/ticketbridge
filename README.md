@@ -8,10 +8,7 @@ High создаёт заявку GLPI со ссылками на разбор в
 (`POST /api/v2/alerts`), включая разные форматы ответа. Для передачи в IRIS
 нужны `TB_IRIS_URL` и `TB_IRIS_KEY`; без них мост продолжает обрабатывать GLPI.
 
-```
-Graylog (HTTP notification) --POST /hook?key=...--> TicketBridge --REST--> GLPI Ticket
-                                                             \--REST--> DFIR-IRIS Alert
-```
+![Мост Graylog → GLPI + DFIR-IRIS](docs/diagram/ticketbridge-flow.png)
 
 ## Скриншоты
 
